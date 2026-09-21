@@ -70,6 +70,10 @@ class dscKeybusInterface {
     // block until the write is complete.
     void write(const char * receivedKeys, bool blockingWrite = false);
 
+    // Re-submits a captured LCD programming field and advances to the next
+    // field. Only captured 2- and 3-digit decimal formats are accepted.
+    bool writeProgrammingFieldNext();
+
     // Write control
     static byte writePartition;                       // Set to a partition number for virtual keypad
     bool writeReady;                                  // True if the library is ready to write a key
@@ -291,6 +295,9 @@ class dscKeybusInterface {
     bool validCRC();
     void writeKeys(const char * writeKeysArray);
     void setWriteKey(const char receivedKey);
+    void setWriteKeyCode(byte keyCode);
+    void writeProgrammingFieldSequence();
+    void invalidateProgrammingFieldDisplay();
     static void dscClockInterrupt();
     static bool redundantPanelData(byte previousCmd[], volatile byte currentCmd[], byte checkedBytes = dscReadSize);
 
@@ -302,6 +309,15 @@ class dscKeybusInterface {
     Stream* stream;
     const char* writeKeysArray;
     bool writeKeysPending;
+    bool programmingFieldWriteActive;
+    byte programmingFieldKeysRemaining;
+    unsigned long programmingFieldLastKeyTime;
+    bool programmingInstallerActive;
+    bool programmingFieldDisplayAvailable;
+    byte programmingFieldDisplay[4];
+    byte programmingFieldDisplayDigits;
+    byte programmingFieldDisplayStatus;
+    unsigned long programmingFieldDisplayTime;
     bool writeAccessCode[dscPartitions];
     bool queryResponse;
     bool previousTrouble;
@@ -328,6 +344,9 @@ class dscKeybusInterface {
     static char writeKey;
     static byte panelBitCount, panelByteCount;
     static volatile bool writeKeyPending;
+    static volatile bool programmingFieldArmResponse;
+    static volatile bool programmingFieldResponsePending;
+    static volatile byte programmingFieldResponse[5];
     static volatile bool writeAlarm, starKeyCheck, starKeyWait[dscPartitions];
     static volatile bool moduleDataDetected, moduleDataCaptured;
     static volatile unsigned long clockHighTime, keybusTime;

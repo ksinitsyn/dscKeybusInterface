@@ -18,6 +18,7 @@
  */
 
 #include "dscKeybus.h"
+#include "dscProgrammingField.h"
 
 
 #if defined(ESP32)
@@ -37,6 +38,14 @@ dscKeybusInterface::dscKeybusInterface(byte setClockPin, byte setReadPin, byte s
   processModuleData = false;
   writePartition = 1;
   pauseStatus = false;
+  programmingFieldWriteActive = false;
+  programmingFieldKeysRemaining = 0;
+  programmingFieldLastKeyTime = 0;
+  programmingInstallerActive = false;
+  programmingFieldDisplayAvailable = false;
+  programmingFieldDisplayDigits = 0;
+  programmingFieldDisplayStatus = 0;
+  programmingFieldDisplayTime = 0;
 }
 
 
@@ -146,6 +155,7 @@ bool dscKeybusInterface::loop() {
 
   // Writes keys when multiple keys are sent as a char array
   if (writeKeysPending) writeKeys(writeKeysArray);
+  if (programmingFieldWriteActive) writeProgrammingFieldSequence();
 
   // Skips processing if the panel data buffer is empty
   if (panelBufferLength == 0) return false;
@@ -189,7 +199,7 @@ bool dscKeybusInterface::loop() {
   }
 
   // Sets writeReady status
-  if (!writeKeyPending && !writeKeysPending) writeReady = true;
+  if (!writeKeyPending && !writeKeysPending && !programmingFieldWriteActive) writeReady = true;
   else writeReady = false;
 
   // Skips redundant data sent constantly while in installer programming
@@ -231,6 +241,26 @@ bool dscKeybusInterface::loop() {
     case 0xEB: if (dscPartitions > 2) processPanel_0xEB(); break;  // Date, time, system status messages - partitions 1-8
   }
 
+  // Retains the source bytes for the purpose-built programming scroll inside
+  // the library. Callers can request a next-field operation but cannot supply
+  // the value that will be written back to the panel.
+  if (panelData[0] == 0x16 && validCRC() && panelData[2] == 0x0E) {
+    programmingInstallerActive = !(panelData[4] & 0x10);
+    if (!programmingInstallerActive) invalidateProgrammingFieldDisplay();
+  }
+
+  const byte programmingStatus = status[writePartition - 1];
+  if (programmingStatus != 0xE6 && programmingStatus != 0xE7) {
+    invalidateProgrammingFieldDisplay();
+  }
+  else if (panelData[0] == 0x6E && programmingInstallerActive && validCRC()) {
+    for (byte i = 0; i < 4; i++) programmingFieldDisplay[i] = panelData[i + 2];
+    programmingFieldDisplayDigits = programmingStatus == 0xE7 ? 3 : 2;
+    programmingFieldDisplayStatus = programmingStatus;
+    programmingFieldDisplayTime = millis();
+    programmingFieldDisplayAvailable = true;
+  }
+
   return true;
 }
 
@@ -238,6 +268,7 @@ bool dscKeybusInterface::loop() {
 bool dscKeybusInterface::handleModule() {
   if (!moduleDataCaptured) return false;
   moduleDataCaptured = false;
+  invalidateProgrammingFieldDisplay();
 
   if (moduleBitCount < 8) return false;
 
@@ -255,8 +286,10 @@ bool dscKeybusInterface::handleModule() {
 // Sets up writes for a single key
 void dscKeybusInterface::write(const char receivedKey) {
 
+  invalidateProgrammingFieldDisplay();
+
   // Blocks if a previous write is in progress
-  while(writeKeyPending || writeKeysPending) {
+  while(writeKeyPending || writeKeysPending || programmingFieldWriteActive) {
     loop();
     #if defined(ESP8266)
     yield();
@@ -270,8 +303,10 @@ void dscKeybusInterface::write(const char receivedKey) {
 // Sets up writes for multiple keys sent as a char array
 void dscKeybusInterface::write(const char *receivedKeys, bool blockingWrite) {
 
+  invalidateProgrammingFieldDisplay();
+
   // Blocks if a previous write is in progress
-  while(writeKeyPending || writeKeysPending) {
+  while(writeKeyPending || writeKeysPending || programmingFieldWriteActive) {
     loop();
     #if defined(ESP8266)
     yield();
@@ -296,6 +331,69 @@ void dscKeybusInterface::write(const char *receivedKeys, bool blockingWrite) {
     }
   }
   else writeKeys(writeKeysArray);
+}
+
+
+// Queues the physical LCD-keypad sequence observed for moving to the next
+// programming field: one 0xF7 cursor key per digit, 0xAA submit, then a reply
+// to the panel's 0x70 query. The reply is derived only from 0x6E display bytes
+// captured by this library and supports no arbitrary payload.
+bool dscKeybusInterface::writeProgrammingFieldNext() {
+  if (!virtualKeypad || writeKeyPending || writeKeysPending || programmingFieldWriteActive ||
+      programmingFieldArmResponse || programmingFieldResponsePending || writePartition == 0 ||
+      writePartition > dscPartitions || disabled[writePartition - 1]) return false;
+  const byte status = this->status[writePartition - 1];
+  if (!programmingInstallerActive || !programmingFieldDisplayAvailable ||
+      programmingFieldDisplayStatus != status || millis() - programmingFieldDisplayTime > 5000 ||
+      (status != 0xE6 && status != 0xE7)) {
+    invalidateProgrammingFieldDisplay();
+    return false;
+  }
+
+  byte encodedResponse[5];
+  if (!dscEncodeProgrammingFieldReply(programmingFieldDisplay,
+                                      programmingFieldDisplayDigits,
+                                      encodedResponse)) {
+    invalidateProgrammingFieldDisplay();
+    return false;
+  }
+  for (byte i = 0; i < 5; i++) programmingFieldResponse[i] = encodedResponse[i];
+
+  programmingFieldKeysRemaining = programmingFieldDisplayDigits + 1;  // 0xF7 per digit, then 0xAA.
+  invalidateProgrammingFieldDisplay();
+  programmingFieldWriteActive = true;
+  programmingFieldLastKeyTime = 0;
+  writeReady = false;
+  return true;
+}
+
+
+void dscKeybusInterface::invalidateProgrammingFieldDisplay() {
+  programmingFieldDisplayAvailable = false;
+  programmingFieldDisplayDigits = 0;
+}
+
+
+void dscKeybusInterface::writeProgrammingFieldSequence() {
+  if (writeKeyPending) return;
+  if (programmingFieldLastKeyTime != 0 && millis() - programmingFieldLastKeyTime < 300) return;
+
+  if (programmingFieldKeysRemaining > 1) {
+    setWriteKeyCode(0xF7);
+    programmingFieldKeysRemaining--;
+    programmingFieldLastKeyTime = millis();
+  }
+  else if (programmingFieldKeysRemaining == 1) {
+    programmingFieldArmResponse = true;
+    setWriteKeyCode(0xAA);
+    programmingFieldKeysRemaining = 0;
+    programmingFieldLastKeyTime = millis();
+  }
+  else {
+    if (programmingFieldResponsePending && millis() - programmingFieldLastKeyTime < 2000) return;
+    programmingFieldResponsePending = false;
+    programmingFieldWriteActive = false;
+  }
 }
 
 
@@ -421,6 +519,27 @@ void dscKeybusInterface::setWriteKey(const char receivedKey) {
       writeReady = false;
     }
   }
+}
+
+
+// Queues a protocol-internal keypad code without exposing a raw-code API.
+void dscKeybusInterface::setWriteKeyCode(byte keyCode) {
+  if (writeKeyPending || disabled[writePartition - 1] || dscPartitions < writePartition) return;
+
+  writeKey = keyCode;
+  switch (writePartition) {
+    case 1:
+    case 5: writeByte = 2; writeBit = 9; break;
+    case 2:
+    case 6: writeByte = 3; writeBit = 17; break;
+    case 3:
+    case 7: writeByte = 8; writeBit = 57; break;
+    case 4:
+    case 8: writeByte = 9; writeBit = 65; break;
+    default: writeByte = 2; writeBit = 9; break;
+  }
+  writeKeyPending = true;
+  writeReady = false;
 }
 
 
@@ -562,6 +681,19 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt() {
       static bool writeRepeat = false;
       static bool writeCmd = false;
 
+      // Responds to the one 0x70 query caused by the purpose-built LCD field
+      // submit. Bytes 2-6 occupy panel bit positions 9-48 (the stop bit is 8).
+      if (programmingFieldResponsePending && isrPanelData[0] == 0x70 &&
+          isrPanelBitTotal >= 9 && isrPanelBitTotal <= 48) {
+        const byte responseBit = isrPanelBitTotal - 9;
+        const byte responseByte = responseBit / 8;
+        const byte bitInByte = responseBit % 8;
+        if (!((programmingFieldResponse[responseByte] >> (7 - bitInByte)) & 0x01)) {
+          digitalWrite(dscWritePin, HIGH);
+        }
+        if (isrPanelBitTotal == 48) programmingFieldResponsePending = false;
+      }
+
       if (writePartition <= 4 && statusCmd == 0x05) writeCmd = true;
       else if (writePartition >= 5 && statusCmd == 0x1B) writeCmd = true;
       else writeCmd = false;
@@ -610,7 +742,13 @@ void IRAM_ATTR dscKeybusInterface::dscClockInterrupt() {
           // Resets counters when the write is complete
           if (isrPanelBitTotal == writeBit + 7) {
             if (starKeyCheck) starKeyWait[writePartition - 1] = true;  // Handles waiting until the panel is ready after pressing '*'
-            else writeKeyPending = false;
+            else {
+              writeKeyPending = false;
+              if (programmingFieldArmResponse && static_cast<byte>(writeKey) == 0xAA) {
+                programmingFieldArmResponse = false;
+                programmingFieldResponsePending = true;
+              }
+            }
             writeStart = false;
           }
         }
